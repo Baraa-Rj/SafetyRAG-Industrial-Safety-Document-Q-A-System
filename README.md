@@ -1,113 +1,139 @@
-# Safety RAG
+# SafetyRAG
 
-Retrieval-augmented question answering over the safety-vision corpus: the detection
-source code, the graduation report, the pilot SOPs, and the requirements documents.
-Ask a question in natural language, get an answer with a citation for every claim.
+**Ask a question across a project's code, reports and safety documents, and get an answer with numbered sources.**
 
-```
-$ safety-rag ask "how does fall detection avoid false positives?"
-- Fall detection is a temporal gate over the detector's dedicated fallen class, so a
-  worker on the ground is detected directly without a separate classifier. [1]
-- FallDetector confirms a fall only after the fallen class is sustained for several
-  consecutive frames on the same track. [1]
-- Implemented in `settings.py › FallDetectionConfig`. [3]
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Retrieval: BM25 + embeddings](https://img.shields.io/badge/retrieval-BM25%20%2B%20embeddings-6f42c1)
+![Works offline](https://img.shields.io/badge/API%20key-optional-2ea44f)
+
+```console
+$ safety-rag ask "how is a worker identified?" -k 2
+- WorkerIdentifier reads QR badges from the cropped person region using OpenCV's
+  multi-code detector, which proved markedly more reliable than the single-code decoder. [1]
+- Figure shows a worker identified from the QR badge on their vest, the decoded
+  identifier displayed alongside the worker's compliance state. [1]
+- Implemented in `pipeline.py › SafetyPipeline`. [2]
 
 Sources (extractive):
-  [1] implementation.tex › Implementation of the Vision Pipeline › Fall Detection
-  [2] README.md › Safety Vision › Features
-  [3] settings.py › FallDetectionConfig
+  [1] implementation.tex › Implementation › … › Worker Identification
+  [2] pipeline.py › SafetyPipeline
 ```
 
-## Corpus
+*A real answer, assembled without a language model. Source paths are shortened.*
 
-Sources are declared in [`corpus.json`](corpus.json) — add a path there, not in code.
-The default set spans five sources and ~450 chunks:
+I built it to answer questions about my graduation project, [Safety Vision](https://github.com/Baraa-Rj/safety-vision), whose knowledge is spread over Python code, a LaTeX report, Word requirements and PDF procedures. It works on any folder of those file types.
 
-| Source | Content |
-|---|---|
-| `safety-vision-code` | `src/`, `config/`, `scripts/`, `tests/` of the safety-vision repo |
-| `safety-vision-docs` | its README and `docs/` |
-| `graduation-report` | the COMP4200 report LaTeX chapters |
-| `requirements-and-sops` | requirements specs (.docx) and pilot SOPs (.pdf) |
-| `system-writeups` | system overview PDFs |
+- **Hybrid retrieval, written by hand:** a BM25 index and dense embeddings, joined with reciprocal rank fusion. No vector database and no RAG framework.
+- **Finds code as well as prose:** identifiers are indexed whole and in parts, so "PPE detection" finds `ppe_detector.py`.
+- **Works without an API key:** it then answers with sentences taken from the sources. With a key, a language model writes the answer from the same passages.
+- **42 tests**, including one that checks every citation points to a passage that was actually retrieved.
 
-`.py`, `.md`, `.tex`, `.pdf`, and `.docx` are ingested. PDFs go through poppler's
-`pdftotext`; LaTeX is flattened to headings so chapters chunk by section instead of
-arriving as one blob.
-
-## Setup
-
-Requires **Python 3.10+** and `pdftotext` (`sudo apt install poppler-utils`) for PDFs.
+## Try it on your own documents
 
 ```bash
-python3 -m venv --system-site-packages .venv
-./.venv/bin/pip install -e ".[dense,docx,dev]"
-./.venv/bin/python -m safety_rag.cli index
+git clone https://github.com/Baraa-Rj/SafetyRAG-Industrial-Safety-Document-Q-A-System safety-rag
+cd safety-rag
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dense,docx]"        # leave out "dense" for keyword search only
 ```
 
-Check what's available before trusting a degraded answer:
+PDFs also need poppler (`sudo apt install poppler-utils`).
+
+Describe your documents in a small file, `my-corpus.json`:
+
+```json
+{
+  "sources": [
+    { "label": "docs", "root": "~/my-project", "kind": "prose", "include": ["README.md", "docs/**/*.md", "*.pdf"] },
+    { "label": "code", "root": "~/my-project", "kind": "code",  "include": ["src/**/*.py"] }
+  ]
+}
+```
+
+Then index it and ask:
 
 ```bash
-./.venv/bin/python -m safety_rag.cli doctor
+safety-rag --corpus my-corpus.json index
+safety-rag ask "how do I configure the camera?"
+safety-rag search "QR badge" -k 5 --label code
 ```
 
-## Usage
-
-```bash
-safety-rag index                 # build the index from corpus.json
-safety-rag index --check         # report which documents changed since the build
-safety-rag index --no-dense      # lexical-only, no embedding model
-safety-rag search "QR badge scanning" -k 5
-safety-rag search "zone permissions" --label safety-vision-code
-safety-rag ask "what is unfinished in the system?"
-safety-rag ask "what hardware does the pilot need?" --show-context
-safety-rag stats
-```
+The [`corpus.json`](corpus.json) in this repository points to folders on my own machine. It is there as an example, so pass your own file with `--corpus`.
 
 ## How it works
 
+```mermaid
+flowchart LR
+    S[".py .md .tex .pdf .docx"] --> L[Loaders] --> C["Chunking<br/>by heading or function"]
+    C --> B[BM25 index]
+    C --> E["Embeddings<br/>all-MiniLM-L6-v2"]
+    Q([Question]) --> B & E
+    B & E --> F["Reciprocal<br/>rank fusion"]
+    F --> G["Cutoffs and<br/>near-duplicate filter"]
+    G --> A["Answer with<br/>numbered sources"]
 ```
-corpus.json ─▶ loaders ─▶ chunking ─▶ ┬─ BM25 index ──┐
-                                      └─ embeddings ──┴─▶ RRF fusion ─▶ answer + citations
+
+**Why two retrievers.** BM25 is exact: it finds `mAP@50`, `SR1.2` or a function name. Embeddings handle the opposite case, where the question and the document share no words. Rank fusion combines the two lists without having to calibrate their scores against each other.
+
+**Why it sometimes returns fewer results.** A small corpus always has a "best" match, even when nothing is relevant. Chunks below a cosine floor are treated as unrelated, and results far weaker than the top hit are dropped instead of filling up to `top_k`. When nothing is left, it says so. The same index of the Safety Vision code and report, asked something it cannot know:
+
+```console
+$ safety-rag ask "what is the capital of France?"
+No indexed passage matches that question.
 ```
 
-**Retrieval is hybrid.** BM25 handles exact terms — identifiers, `mAP@50`, `SR1.2` —
-and its tokenizer emits both whole identifiers and their parts, so a query for "PPE
-detection" reaches `ppe_detector.py`. Dense embeddings handle paraphrase, where the
-question and the document share no vocabulary. The two ranked lists are fused with
-reciprocal rank fusion.
+**What I removed.** An earlier version pushed for diverse results. It demoted the group of passages that held the right evidence, so only near-duplicates are filtered now.
 
-Two guards keep a small corpus honest: a cosine floor, below which a chunk is
-unrelated rather than weakly related, and a relevance cutoff that returns *fewer*
-results rather than padding to `top_k` with noise. Only near-duplicates are
-suppressed — broader diversity forcing was tried and removed, because it demoted the
-correct evidence cluster.
+**Structure is kept.** Code is split at functions and classes. Prose is split at headings, and LaTeX is flattened so that chapters split by section. That is why a citation can name the exact section.
 
-**Answering degrades instead of failing.** With `ANTHROPIC_API_KEY` or
-`OPENAI_API_KEY` set, an LLM writes the answer from the retrieved context, prompted to
-cite sources and to refuse rather than guess. With no key — the default state of this
-machine — answers are extractive: sentences selected from the retrieved chunks by
-query overlap, each carrying its source number. Retrieval quality is identical either
-way; only the prose differs.
+## Every dependency is optional
 
-The same applies to ingestion and retrieval. No `sentence-transformers` means
-lexical-only. No `pdftotext` means PDFs are skipped. Each of these is reported by
-`doctor` rather than failing at query time.
+| Missing | What happens instead |
+|---|---|
+| `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` | Answers are assembled from source sentences instead of being written by a model. Retrieval is identical. |
+| `sentence-transformers` | Keyword search only |
+| `pdftotext` | PDFs are skipped |
+| `python-docx` | Word files are skipped |
+
+`safety-rag doctor` reports what is available before you rely on an answer:
+
+```console
+$ safety-rag doctor
+ingestion:
+  [ok] pdftotext: /usr/local/bin/pdftotext
+  [ok] python-docx: available
+retrieval:
+  [--] sentence-transformers: missing — lexical-only retrieval
+generation:
+  [--] llm key: none set — extractive answers
+index:
+  [ok] index: 216 chunks, built 2026-12-27T00:52:36
+  [ok] freshness: up to date
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `index` | Build the index. `--check` lists documents that changed since the build, `--no-dense` skips embeddings. |
+| `ask "…"` | Answer with citations. `--show-context` prints the passages, `--mode` forces `llm` or `extractive`. |
+| `search "…"` | Show ranked passages with their scores. `-k` sets how many, `--label` limits the source. |
+| `stats`, `doctor` | Describe the index; check the environment. |
+
+`--corpus` and `--index-dir` go before the command.
 
 ## Tests
 
 ```bash
-./.venv/bin/python -m pytest
+pip install -e ".[dev]"
+pytest
 ```
 
-42 tests covering tokenization, BM25 ranking, chunk structure, LaTeX cleanup, loader
-failure handling, index round-tripping, retrieval filters, and citation integrity.
+They cover tokenisation, BM25 ranking, chunk structure, LaTeX clean-up, loader failures, index round trips, retrieval filters and citation integrity.
 
 ## Limitations
 
-- **Answer quality without an LLM key is extractive**, not generative: it quotes the
-  corpus rather than synthesizing across sources. Set a key for prose answers.
-- **No incremental indexing.** `index --check` detects staleness; the rebuild is
-  full (~30s on this corpus).
-- Scanned PDFs without a text layer yield nothing — there is no OCR step.
-- Tables in PDFs flatten to text and lose their column structure.
+- **Retrieval quality has not been measured.** There is no labelled question set yet, so this README makes no accuracy claim.
+- Without a key, answers quote the sources; they do not combine them.
+- Indexing is a full rebuild each time.
+- Scanned PDFs yield nothing, because there is no OCR. Tables in PDFs lose their columns.
